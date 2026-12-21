@@ -12,7 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from diffusers.utils.peft_utils import get_peft_kwargs
+import torch
+
+from diffusers import UNet2DConditionModel
+from diffusers.utils import is_peft_available
+from diffusers.utils.peft_utils import get_peft_kwargs, scale_lora_layers, unscale_lora_layers
+
+from ..testing_utils import require_peft_backend
+
+
+if is_peft_available():
+    from peft import LoraConfig
 
 
 def _rank_dict(module_ranks):
@@ -112,3 +122,72 @@ def test_text_encoder_alpha_pattern_handles_mlp_and_text_projection():
     kwargs = get_peft_kwargs({"m.lora_B.weight": 4}, network_alphas, peft_state_dict, is_unet=False)
     assert kwargs["lora_alpha"] == 8.0
     assert kwargs["alpha_pattern"] == {"encoder.layers.0.mlp.fc2": 4.0}
+
+
+def _tiny_unet_with_two_adapters():
+    torch.manual_seed(0)
+    unet = UNet2DConditionModel(
+        sample_size=8,
+        in_channels=4,
+        out_channels=4,
+        block_out_channels=(8,),
+        layers_per_block=1,
+        norm_num_groups=4,
+        attention_head_dim=2,
+        cross_attention_dim=8,
+        down_block_types=("CrossAttnDownBlock2D",),
+        up_block_types=("CrossAttnUpBlock2D",),
+    ).eval()
+    lora_config = LoraConfig(target_modules=["to_q"], r=2, lora_alpha=2, init_lora_weights=False)
+    unet.add_adapter(lora_config, adapter_name="a")
+    unet.add_adapter(lora_config, adapter_name="b")
+    unet.set_adapters(["a", "b"], weights=[0.25, 0.75])
+    return unet
+
+
+def _active_lora_layer(model):
+    return next(module for module in model.modules() if hasattr(module, "scaling"))
+
+
+@require_peft_backend
+def test_scale_lora_layers_zero_restores_custom_adapter_weights():
+    # Regression test for https://github.com/huggingface/diffusers/issues/15696:
+    # `scale=0.0` must restore the weights set by `set_adapters`, not reset them to 1.0.
+    unet = _tiny_unet_with_two_adapters()
+    layer = _active_lora_layer(unet)
+    assert layer.scaling == {"a": 0.25, "b": 0.75}
+
+    scale_lora_layers(unet, 0.0)
+    assert layer.scaling == {"a": 0.0, "b": 0.0}
+    unscale_lora_layers(unet, 0.0)
+    assert layer.scaling == {"a": 0.25, "b": 0.75}
+
+
+@require_peft_backend
+def test_scale_lora_layers_nested_zero_restores_custom_adapter_weights():
+    unet = _tiny_unet_with_two_adapters()
+    layer = _active_lora_layer(unet)
+
+    scale_lora_layers(unet, 0.0)
+    scale_lora_layers(unet, 0.5)
+    unscale_lora_layers(unet, 0.5)
+    assert layer.scaling == {"a": 0.0, "b": 0.0}
+    unscale_lora_layers(unet, 0.0)
+    assert layer.scaling == {"a": 0.25, "b": 0.75}
+
+
+@require_peft_backend
+def test_cross_attention_scale_zero_keeps_adapter_weights():
+    unet = _tiny_unet_with_two_adapters()
+    layer = _active_lora_layer(unet)
+    noise = torch.randn(1, 4, 8, 8)
+    encoder_hidden_states = torch.randn(1, 3, 8)
+
+    with torch.no_grad():
+        output_before = unet(noise, 1, encoder_hidden_states).sample
+        _ = unet(noise, 1, encoder_hidden_states, cross_attention_kwargs={"scale": 0.5}).sample
+        assert layer.scaling == {"a": 0.25, "b": 0.75}
+        _ = unet(noise, 1, encoder_hidden_states, cross_attention_kwargs={"scale": 0.0}).sample
+        assert layer.scaling == {"a": 0.25, "b": 0.75}
+        output_after = unet(noise, 1, encoder_hidden_states).sample
+    assert torch.allclose(output_after, output_before)

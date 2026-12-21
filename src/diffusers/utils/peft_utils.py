@@ -121,6 +121,20 @@ def scale_lora_layers(model, weight):
 
     for module in model.modules():
         if isinstance(module, BaseTunerLayer):
+            if weight == 0 and hasattr(module, "scaling"):
+                # `scale_layer(0.0)` zeroes the scaling factors, so `unscale_layer(0.0)` cannot divide them
+                # back. Remember the scaling factors to restore them in `unscale_lora_layers`.
+                scaling_before_zero = getattr(module, "_diffusers_lora_scaling_before_zero", None)
+                if scaling_before_zero is None:
+                    scaling_before_zero = []
+                    module._diffusers_lora_scaling_before_zero = scaling_before_zero
+                scaling_before_zero.append(
+                    {
+                        adapter_name: module.scaling[adapter_name]
+                        for adapter_name in module.active_adapters
+                        if adapter_name in module.scaling
+                    }
+                )
             module.scale_layer(weight)
 
 
@@ -146,9 +160,15 @@ def unscale_lora_layers(model, weight: float | None = None):
             if weight != 0:
                 module.unscale_layer(weight)
             else:
-                for adapter_name in module.active_adapters:
-                    # if weight == 0 unscale should re-set the scale to the original value.
-                    module.set_scale(adapter_name, 1.0)
+                scaling_before_zero = getattr(module, "_diffusers_lora_scaling_before_zero", None)
+                if scaling_before_zero:
+                    for adapter_name, scaling in scaling_before_zero.pop().items():
+                        if adapter_name in module.scaling:
+                            module.scaling[adapter_name] = scaling
+                else:
+                    for adapter_name in module.active_adapters:
+                        # if weight == 0 unscale should re-set the scale to the original value.
+                        module.set_scale(adapter_name, 1.0)
 
 
 # Maps the LoRA weight suffix of a text-encoder network alpha key (diffusers naming)
